@@ -102,10 +102,9 @@ struct FaceLandmarkerOutput: Sendable {
 
 // MARK: - FaceLandmarkerService
 
-/// Actor-isolated MediaPipe FaceLandmarker wrapper. Owns the `FaceLandmarker`
-/// instance and its live-stream delegate; exposes results as an
-/// `AsyncStream` so consumers pull them with normal Swift Concurrency rather
-/// than implementing a delegate themselves.
+/// Actor-isolated MediaPipe FaceLandmarker wrapper. Configures the
+/// FaceLandmarker's live-stream result handler and exposes results as an
+/// `AsyncStream` so consumers pull them with normal Swift Concurrency.
 ///
 /// Threading: `detectAsync(pixelBuffer:timestampMs:)` submits work and
 /// returns immediately — it does not block on inference. MediaPipe invokes
@@ -120,7 +119,6 @@ actor FaceLandmarkerService {
 
     private let configuration: FaceLandmarkerConfiguration
     private var faceLandmarker: FaceLandmarker?
-    private var delegateBridge: LiveStreamResultBridge?
 
     /// MediaPipe's live-stream mode requires strictly increasing timestamps.
     private var lastTimestampMs: Int = -1
@@ -179,7 +177,7 @@ actor FaceLandmarkerService {
             throw error
         }
 
-        let options = FaceLandmarkerOptions()
+        var options = FaceLandmarkerOptions()
         options.baseOptions.modelAssetPath = modelPath
         options.runningMode = .liveStream
         options.numFaces = configuration.numFaces
@@ -189,9 +187,24 @@ actor FaceLandmarkerService {
         options.outputFaceBlendshapes = configuration.outputFaceBlendshapes
         options.outputFacialTransformationMatrixes = configuration.outputFacialTransformationMatrixes
 
-        let bridge = LiveStreamResultBridge(service: self)
-        options.faceLandmarkerLiveStreamDelegate = bridge
-        self.delegateBridge = bridge
+        options.liveStreamResultHandler = { [weak self] result, timestampInMilliseconds in
+            Task {
+                switch result {
+                case .success(let landmarkerResult):
+                    await self?.handleResult(
+                        landmarkerResult,
+                        timestampInMilliseconds: timestampInMilliseconds,
+                        error: nil
+                    )
+                case .failure(let error):
+                    await self?.handleResult(
+                        nil,
+                        timestampInMilliseconds: timestampInMilliseconds,
+                        error: error
+                    )
+                }
+            }
+        }
 
         do {
             self.faceLandmarker = try FaceLandmarker(options: options)
@@ -208,7 +221,6 @@ actor FaceLandmarkerService {
     /// Call when monitoring stops (e.g. trip ended, app backgrounded).
     func shutdown() {
         faceLandmarker = nil
-        delegateBridge = nil
         lastTimestampMs = -1
         lastImageWidth = 0
         lastImageHeight = 0
@@ -268,11 +280,10 @@ actor FaceLandmarkerService {
         }
     }
 
-    // MARK: - Delegate callback entry point
+    // MARK: - Live-stream callback entry point
 
-    /// Invoked by `LiveStreamResultBridge` on MediaPipe's result callback.
-    /// Runs on this actor, so mutation of `lastImageWidth`/`lastImageHeight`
-    /// reads and stream yields are all serialized safely.
+    /// Invoked by MediaPipe's liveStreamResultHandler. The handler hops to
+    /// this actor before reading dimensions or yielding stream results.
     fileprivate func handleResult(
         _ result: FaceLandmarkerResult?,
         timestampInMilliseconds: Int,
@@ -310,32 +321,5 @@ actor FaceLandmarkerService {
             imageHeight: lastImageHeight
         )
         resultContinuation.yield(output)
-    }
-}
-
-// MARK: - Live-Stream Delegate Bridge
-
-/// MediaPipe's `FaceLandmarkerLiveStreamDelegate` must be a reference type
-/// conforming to `AnyObject`, so it cannot be the actor itself. This bridge
-/// receives the callback on MediaPipe's internal thread and forwards it into
-/// `FaceLandmarkerService` via a `Task`, keeping all result-handling state
-/// changes confined to the actor.
-private final class LiveStreamResultBridge: NSObject, FaceLandmarkerLiveStreamDelegate, @unchecked Sendable {
-    private weak var service: FaceLandmarkerService?
-
-    init(service: FaceLandmarkerService) {
-        self.service = service
-    }
-
-    func faceLandmarker(
-        _ faceLandmarker: FaceLandmarker,
-        didFinishDetection result: FaceLandmarkerResult?,
-        timestampInMilliseconds: Int,
-        error: Error?
-    ) {
-        guard let service else { return }
-        Task {
-            await service.handleResult(result, timestampInMilliseconds: timestampInMilliseconds, error: error)
-        }
     }
 }
