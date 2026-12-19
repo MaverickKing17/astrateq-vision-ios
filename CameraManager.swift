@@ -9,6 +9,10 @@
 //  Requires: iOS 17+, Swift 6 (strict concurrency)
 //
 
+import AVFoundation
+import CoreVideo
+import os.log
+
 // A retained camera frame is transferred between actors without mutation.
 struct CameraFrame: @unchecked Sendable {
     let pixelBuffer: CVPixelBuffer
