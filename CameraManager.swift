@@ -83,10 +83,7 @@ actor CameraManager {
 
     // MARK: AVFoundation objects
 
-    /// AVCaptureVideoPreviewLayer needs a stable reference to the session
-    /// outside this actor. This is a deliberately narrow concurrency escape
-    /// hatch: all session configuration and lifecycle operations must still
-    /// be performed on sessionQueue by CameraManager.
+    /// Stable reference for the preview layer; session mutation remains on sessionQueue.
     nonisolated(unsafe) let session = AVCaptureSession()
     private var videoInput: AVCaptureDeviceInput?
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -211,7 +208,7 @@ actor CameraManager {
         isConfigured = true
     }
 
-    /// Runs entirely on sessionQueue. Marked nonisolated because it must
+    /// Runs entirely on `sessionQueue`. Marked `nonisolated` because it must
     /// execute synchronously off-actor to satisfy AVCaptureSession's
     /// begin/commitConfiguration contract without hopping back and forth.
     nonisolated private func configureSessionSync() throws {
@@ -267,7 +264,7 @@ actor CameraManager {
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ]
-        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.alwaysDiscardsLateVideoFrames = true // critical: prevents backlog under thermal pressure
 
         let bridge = FrameDelegateBridge(manager: self)
         videoOutput.setSampleBufferDelegate(bridge, queue: sessionQueue)
@@ -278,9 +275,10 @@ actor CameraManager {
         }
         session.addOutput(videoOutput)
 
+        // Mirror + orientation for the front camera preview/inference consistency.
         if let connection = videoOutput.connection(with: .video) {
             if connection.isVideoRotationAngleSupported(90) {
-                connection.videoRotationAngle = 90
+                connection.videoRotationAngle = 90 // portrait
             }
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
@@ -288,6 +286,9 @@ actor CameraManager {
             }
         }
 
+        // Own pixel buffer pool for recycled output buffers (used when we
+        // need to hand MediaPipe a buffer decoupled from AVFoundation's
+        // internal pool lifetime, e.g. after color conversion/copy).
         let poolAttributes: [String: Any] = [
             kCVPixelBufferPoolMinimumBufferCountKey as String: 3
         ]
@@ -417,6 +418,9 @@ actor CameraManager {
 
     // MARK: - Frame ingestion (called by delegate bridge)
 
+    /// Invoked by `FrameDelegateBridge` for every captured sample buffer.
+    /// Copies the buffer into our pool (when available) to fully decouple
+    /// lifetime from AVFoundation's internal buffer pool, then yields it.
     fileprivate func ingest(sampleBuffer: CMSampleBuffer) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             droppedFrameCount += 1
@@ -427,6 +431,8 @@ actor CameraManager {
         if let recycled = recycledBuffer(copying: pixelBuffer) {
             outputBuffer = recycled
         } else {
+            // Fallback: pass the original through. Caller must not retain
+            // it past processing, since AVFoundation may reuse it.
             outputBuffer = pixelBuffer
         }
 
@@ -440,6 +446,9 @@ actor CameraManager {
         }
     }
 
+    /// Copies `source` into a buffer drawn from our recycling pool so the
+    /// inference pipeline can hold it beyond the delegate callback's
+    /// lifetime without pinning AVFoundation's own pool.
     private func recycledBuffer(copying source: CVPixelBuffer) -> CVPixelBuffer? {
         guard let pool = pixelBufferPool else { return nil }
 
@@ -479,6 +488,11 @@ actor CameraManager {
 
 // MARK: - Delegate Bridge
 
+/// AVCaptureVideoDataOutputSampleBufferDelegate cannot be an `actor` (it
+/// must be a plain NSObject-conforming class for Objective-C interop), so
+/// this small `Sendable` bridge receives callbacks on `sessionQueue` and
+/// forwards them into the actor via a `Task`. Kept intentionally minimal —
+/// no state beyond a weak reference to avoid retain cycles with the session.
 private final class FrameDelegateBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private weak var manager: CameraManager?
 
@@ -491,7 +505,21 @@ private final class FrameDelegateBridge: NSObject, AVCaptureVideoDataOutputSampl
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        // `alwaysDiscardsLateVideoFrames = true` on the output means this
+        // delegate is never called with a backlog; each call is the latest
+        // frame. We still hop through the actor to keep all mutable state
+        // (counters, continuation) single-threaded.
         guard let manager else { return }
         Task { await manager.ingest(sampleBuffer: sampleBuffer) }
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didDrop sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        // AVFoundation dropped the frame before delivery (e.g. downstream
+        // congestion). Nothing to ingest, but useful for future telemetry
+        // hooks if you want to log drop reasons via CMSampleBufferGetAttachment.
     }
 }
