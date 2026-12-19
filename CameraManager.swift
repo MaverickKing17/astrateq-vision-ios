@@ -13,6 +13,11 @@ import AVFoundation
 import CoreVideo
 import os.log
 
+// A retained camera frame is transferred between actors without mutation.
+struct CameraFrame: @unchecked Sendable {
+    let pixelBuffer: CVPixelBuffer
+}
+
 // MARK: - Errors
 
 enum CameraError: Error, LocalizedError, Sendable {
@@ -71,8 +76,8 @@ actor CameraManager {
     /// Downstream consumers (inference pipeline) iterate this stream.
     /// Buffers are retained only for the duration of one iteration —
     /// consumers must not hold references beyond their processing scope.
-    private(set) var frameStream: AsyncStream<CVPixelBuffer>!
-    private var frameContinuation: AsyncStream<CVPixelBuffer>.Continuation!
+    private(set) var frameStream: AsyncStream<CameraFrame>!
+    private var frameContinuation: AsyncStream<CameraFrame>.Continuation!
 
     private(set) var state: CameraSessionState = .idle
 
@@ -106,8 +111,8 @@ actor CameraManager {
 
     init(targetFrameRate: Double = 30.0) {
         self.targetFrameRate = targetFrameRate
-        var continuation: AsyncStream<CVPixelBuffer>.Continuation!
-        let stream = AsyncStream<CVPixelBuffer> { cont in
+        var continuation: AsyncStream<CameraFrame>.Continuation!
+        let stream = AsyncStream<CameraFrame> { cont in
             continuation = cont
         }
         self.frameStream = stream
@@ -430,7 +435,7 @@ actor CameraManager {
             outputBuffer = pixelBuffer
         }
 
-        switch frameContinuation.yield(outputBuffer) {
+        switch frameContinuation.yield(CameraFrame(pixelBuffer: outputBuffer)) {
         case .enqueued:
             deliveredFrameCount += 1
         case .dropped, .terminated:
