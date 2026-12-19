@@ -249,7 +249,7 @@ actor FaceLandmarkerService {
     ///     already applied rotation/mirroring, as in this codebase. Adjust
     ///     if you change that configuration.
     func detectAsync(
-        pixelBuffer: CVPixelBuffer,
+        frame: CameraFrame,
         timestampMs: Int,
         orientation: UIImage.Orientation = .up
     ) throws {
@@ -257,6 +257,7 @@ actor FaceLandmarkerService {
             throw FaceLandmarkerServiceError.notConfigured
         }
 
+        let pixelBuffer = frame.pixelBuffer
         let effectiveTimestamp = timestampMs > lastTimestampMs ? timestampMs : lastTimestampMs + 1
         lastTimestampMs = effectiveTimestamp
         lastImageWidth = CVPixelBufferGetWidth(pixelBuffer)
