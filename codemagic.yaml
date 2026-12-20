@@ -51,6 +51,8 @@ workflows:
             -scheme AstrateqVision \
             -destination 'generic/platform=iOS Simulator' \
             -configuration Debug \
+            -arch arm64 \
+            ONLY_ACTIVE_ARCH=YES \
             -clonedSourcePackagesDirPath SourcePackages \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
