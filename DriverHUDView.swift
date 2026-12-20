@@ -163,8 +163,8 @@ final class DriverHUDViewModel {
 
         captureTask = Task { [weak self] in
             guard let self else { return }
-            for await pixelBuffer in await self.cameraManager.frameStream {
-                await self.submitFrame(pixelBuffer)
+            for await frame in await self.cameraManager.frameStream {
+                await self.submitFrame(frame)
             }
         }
     }
@@ -181,11 +181,11 @@ final class DriverHUDViewModel {
 
     // MARK: - Pipeline steps
 
-    private func submitFrame(_ pixelBuffer: CVPixelBuffer) async {
+    private func submitFrame(_ frame: CameraFrame) async {
         recordFrameArrival()
         let timestampMs = Int(CACurrentMediaTime() * 1000)
         do {
-            try await faceLandmarkerService.detectAsync(pixelBuffer: pixelBuffer, timestampMs: timestampMs)
+            try await faceLandmarkerService.detectAsync(frame: frame, timestampMs: timestampMs)
         } catch {
             // Transient per-frame detection failures shouldn't halt the
             // stream; the next frame gets another chance.

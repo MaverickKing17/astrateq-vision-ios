@@ -13,6 +13,11 @@ import AVFoundation
 import CoreVideo
 import os.log
 
+// A retained camera frame is transferred between actors without mutation.
+struct CameraFrame: @unchecked Sendable {
+    let pixelBuffer: CVPixelBuffer
+}
+
 // MARK: - Errors
 
 enum CameraError: Error, LocalizedError, Sendable {
@@ -71,14 +76,15 @@ actor CameraManager {
     /// Downstream consumers (inference pipeline) iterate this stream.
     /// Buffers are retained only for the duration of one iteration —
     /// consumers must not hold references beyond their processing scope.
-    private(set) var frameStream: AsyncStream<CVPixelBuffer>!
-    private var frameContinuation: AsyncStream<CVPixelBuffer>.Continuation!
+    private(set) var frameStream: AsyncStream<CameraFrame>!
+    private var frameContinuation: AsyncStream<CameraFrame>.Continuation!
 
     private(set) var state: CameraSessionState = .idle
 
     // MARK: AVFoundation objects
 
-    private let session = AVCaptureSession()
+    /// Stable reference for the preview layer; session mutation remains on sessionQueue.
+    nonisolated(unsafe) let session = AVCaptureSession()
     private var videoInput: AVCaptureDeviceInput?
     private let videoOutput = AVCaptureVideoDataOutput()
     private var pixelBufferPool: CVPixelBufferPool?
@@ -106,8 +112,10 @@ actor CameraManager {
 
     init(targetFrameRate: Double = 30.0) {
         self.targetFrameRate = targetFrameRate
-        var continuation: AsyncStream<CVPixelBuffer>.Continuation!
-        let stream = AsyncStream<CVPixelBuffer> { cont in
+        var continuation: AsyncStream<CameraFrame>.Continuation!
+        // Keep only the newest frame if inference falls behind. Driver
+        // monitoring needs current frames, not a backlog of stale frames.
+        let stream = AsyncStream<CameraFrame>(bufferingPolicy: .bufferingNewest(1)) { cont in
             continuation = cont
         }
         self.frameStream = stream
@@ -187,25 +195,19 @@ actor CameraManager {
         guard !isConfigured else { return }
         state = .configuring
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sessionQueue.async { [weak self] in
-                guard let self else { return }
-                do {
-                    try self.configureSessionSync()
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        // Configure from the actor-isolated method so all actor-owned
+        // AVFoundation references and configuration state stay protected.
+        // The capture output still delivers frames on sessionQueue.
+        try configureSessionSync()
 
         isConfigured = true
     }
 
-    /// Runs entirely on `sessionQueue`. Marked `nonisolated` because it must
-    /// execute synchronously off-actor to satisfy AVCaptureSession's
-    /// begin/commitConfiguration contract without hopping back and forth.
-    nonisolated private func configureSessionSync() throws {
+    /// Runs as an actor-isolated operation. This keeps access to
+    /// videoOutput, videoInput, pixelBufferPool and delegateBridge within
+    /// CameraManager's isolation boundary. Delegate callbacks are still
+    /// delivered on the dedicated sessionQueue.
+    private func configureSessionSync() throws {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
@@ -375,6 +377,7 @@ actor CameraManager {
         case .videoDeviceInUseByAnotherClient: return "camera in use by another app"
         case .videoDeviceNotAvailableWithMultipleForegroundApps: return "unavailable in multi-app mode"
         case .videoDeviceNotAvailableDueToSystemPressure: return "system thermal/resource pressure"
+        case .sensitiveContentMitigationActivated: return "camera paused by sensitive-content protection"
         @unknown default: return "unrecognized reason"
         }
     }
@@ -430,7 +433,7 @@ actor CameraManager {
             outputBuffer = pixelBuffer
         }
 
-        switch frameContinuation.yield(outputBuffer) {
+        switch frameContinuation.yield(CameraFrame(pixelBuffer: outputBuffer)) {
         case .enqueued:
             deliveredFrameCount += 1
         case .dropped, .terminated:
