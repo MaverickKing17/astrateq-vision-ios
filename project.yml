@@ -18,6 +18,11 @@ targets:
           - "*.swift"
     info:
       path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.astrateq.vision
+    resources:
+      - path: Resources/face_landmarker.task
     dependencies:
       - package: mediapipe
         product: MediaPipeTasksVision
