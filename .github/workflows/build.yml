@@ -20,6 +20,9 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Prepare App Model Assets
+        run: bash scripts/prepare_assets.sh
+
       - name: Generate Xcode Project
         run: xcodegen generate
 
