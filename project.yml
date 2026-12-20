@@ -4,9 +4,9 @@ options:
   deploymentTarget:
     iOS: "17.0"
 packages:
-  SwiftTasksVision:
-    url: https://github.com/paescebu/SwiftTasksVision
-    from: 0.10.14
+  mediapipe:
+    url: https://github.com/google-ai-edge/mediapipe
+    branch: master
 targets:
   AstrateqVision:
     type: application
@@ -19,5 +19,5 @@ targets:
     info:
       path: Info.plist
     dependencies:
-      - package: SwiftTasksVision
+      - package: mediapipe
         product: MediaPipeTasksVision
