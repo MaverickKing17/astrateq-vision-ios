@@ -113,7 +113,9 @@ actor CameraManager {
     init(targetFrameRate: Double = 30.0) {
         self.targetFrameRate = targetFrameRate
         var continuation: AsyncStream<CameraFrame>.Continuation!
-        let stream = AsyncStream<CameraFrame> { cont in
+        // Keep only the newest frame if inference falls behind. Driver
+        // monitoring needs current frames, not a backlog of stale frames.
+        let stream = AsyncStream<CameraFrame>(bufferingPolicy: .bufferingNewest(1)) { cont in
             continuation = cont
         }
         self.frameStream = stream
@@ -193,25 +195,19 @@ actor CameraManager {
         guard !isConfigured else { return }
         state = .configuring
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sessionQueue.async { [weak self] in
-                guard let self else { return }
-                do {
-                    try self.configureSessionSync()
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        // Configure from the actor-isolated method so all actor-owned
+        // AVFoundation references and configuration state stay protected.
+        // The capture output still delivers frames on sessionQueue.
+        try configureSessionSync()
 
         isConfigured = true
     }
 
-    /// Runs entirely on `sessionQueue`. Marked `nonisolated` because it must
-    /// execute synchronously off-actor to satisfy AVCaptureSession's
-    /// begin/commitConfiguration contract without hopping back and forth.
-    nonisolated private func configureSessionSync() throws {
+    /// Runs as an actor-isolated operation. This keeps access to
+    /// videoOutput, videoInput, pixelBufferPool and delegateBridge within
+    /// CameraManager's isolation boundary. Delegate callbacks are still
+    /// delivered on the dedicated sessionQueue.
+    private func configureSessionSync() throws {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
@@ -381,6 +377,7 @@ actor CameraManager {
         case .videoDeviceInUseByAnotherClient: return "camera in use by another app"
         case .videoDeviceNotAvailableWithMultipleForegroundApps: return "unavailable in multi-app mode"
         case .videoDeviceNotAvailableDueToSystemPressure: return "system thermal/resource pressure"
+        case .sensitiveContentMitigationActivated: return "camera paused by sensitive-content protection"
         @unknown default: return "unrecognized reason"
         }
     }
