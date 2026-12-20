@@ -46,14 +46,6 @@ enum AlertManagerError: Error, LocalizedError, Sendable {
 // MARK: - Configuration
 
 struct AlertConfiguration: Sendable {
-    /// Short, gentle chime played once (plus periodic reminders) while drowsy.
-    var chimeResourceName: String = "drowsy_chime"
-    var chimeResourceExtension: String = "caf"
-
-    /// Loud, looping siren played continuously during a microsleep alarm.
-    var sirenResourceName: String = "microsleep_siren"
-    var sirenResourceExtension: String = "caf"
-
     var drowsyHapticIntensity: Float = 0.4
     var drowsyHapticSharpness: Float = 0.3
     /// How often to re-issue the gentle drowsy nudge if the state persists,
@@ -153,40 +145,42 @@ actor AlertManager {
         registerAudioSessionObservers()
     }
 
+    /// Builds short PCM alert tones in memory. This keeps startup self-contained:
+    /// no separately managed CAF files are required in the app bundle.
     private func loadAudioAssets() throws {
-        chimeBuffer = try Self.loadPCMBuffer(
-            resource: configuration.chimeResourceName,
-            extension: configuration.chimeResourceExtension
-        )
-        sirenBuffer = try Self.loadPCMBuffer(
-            resource: configuration.sirenResourceName,
-            extension: configuration.sirenResourceExtension
-        )
+        chimeBuffer = try makeToneBuffer(duration: 0.28, isSiren: false)
+        sirenBuffer = try makeToneBuffer(duration: 1.0, isSiren: true)
     }
 
-    /// Decodes a bundled audio asset fully into memory once, up front, so
-    /// alert playback at detection time never touches disk I/O or a codec.
-    private nonisolated static func loadPCMBuffer(resource: String, extension ext: String) throws -> AVAudioPCMBuffer {
-        guard let url = Bundle.main.url(forResource: resource, withExtension: ext) else {
-            throw AlertManagerError.audioAssetNotFound("\(resource).\(ext)")
+    private func makeToneBuffer(duration: TimeInterval, isSiren: Bool) throws -> AVAudioPCMBuffer {
+        let sampleRate = 48_000.0
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
+            throw AlertManagerError.audioAssetLoadFailed("Could not create the alert audio format.")
         }
-        let file: AVAudioFile
-        do {
-            file = try AVAudioFile(forReading: url)
-        } catch {
-            throw AlertManagerError.audioAssetLoadFailed(error.localizedDescription)
+
+        let frameCount = AVAudioFrameCount(duration * sampleRate)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+              let samples = buffer.floatChannelData?[0] else {
+            throw AlertManagerError.audioAssetLoadFailed("Could not allocate the alert audio buffer.")
         }
-        guard let buffer = AVAudioPCMBuffer(
-            pcmFormat: file.processingFormat,
-            frameCapacity: AVAudioFrameCount(file.length)
-        ) else {
-            throw AlertManagerError.audioAssetLoadFailed("Could not allocate PCM buffer for \(resource).\(ext).")
+
+        buffer.frameLength = frameCount
+        for frame in 0..<Int(frameCount) {
+            let time = Double(frame) / sampleRate
+            let frequency: Double
+            if isSiren {
+                frequency = time.truncatingRemainder(dividingBy: 0.5) < 0.25 ? 760.0 : 1_020.0
+            } else {
+                frequency = 880.0
+            }
+
+            let attack = min(1.0, time / 0.012)
+            let release = min(1.0, (duration - time) / (isSiren ? 0.06 : 0.08))
+            let envelope = max(0.0, min(attack, release))
+            let amplitude = isSiren ? 0.72 : 0.28
+            samples[frame] = Float(sin(2.0 * .pi * frequency * time) * envelope * amplitude)
         }
-        do {
-            try file.read(into: buffer)
-        } catch {
-            throw AlertManagerError.audioAssetLoadFailed(error.localizedDescription)
-        }
+
         return buffer
     }
 
