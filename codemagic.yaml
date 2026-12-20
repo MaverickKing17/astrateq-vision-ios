@@ -6,6 +6,9 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Prepare App Model Assets
+        script: |
+          bash scripts/prepare_assets.sh
       - name: Generate Xcode Project
         script: |
           brew install xcodegen
@@ -35,6 +38,9 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Prepare App Model Assets
+        script: |
+          bash scripts/prepare_assets.sh
       - name: Generate Xcode Project
         script: |
           brew install xcodegen
